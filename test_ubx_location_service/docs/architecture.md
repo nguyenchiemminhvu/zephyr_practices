@@ -34,7 +34,7 @@ Every component in `include/gnss/` and `src/` obeys the Castle embedded contract
 | **9. 10 ms system tick & `update(...)` overloads** | `platform::tick_source` arms either a Linux `CLOCK_MONOTONIC` timer (`SIGEV_THREAD_ID` `SIGALRM`) or a Zephyr `k_timer` + `k_sem` feeding `castle::events::tick_timer`, invoking `core::update_visitor` (`update(time_point)` > `update(milliseconds)` > `update(tick_count)` > `update()`). |
 | **10. Multi-UART positioning engines** | `max_ports = 2U`: Port 0 (`control_port`) handles TX commands + RX; Port 1 handles auxiliary RX. Separate `port_receiver<0/1>`, `ubx_stream<0/1>`, `nmea_stream<0/1>`, and `data::store` per-port pools run without parser, lock, or snapshot contention. |
 | **11. Runtime Record & Replay modes** | `hal::gnss_hal::enable_recording()` / `disable_recording()` captures raw RX bytes via lock-free SPSC slots to `<GNSS_CFG_RECORD_PREFIX>.port<N>.rec` without interrupting live UART reception. `enable_replay()` / `disable_replay()` gracefully stops active HAL sessions, closes/reopens hardware UARTs, and switches `port_receiver` between `.rec` files and live UARTs at runtime. |
-| **12. Runtime `statistic` service feature** | `service::statistic::enable()` / `disable()` dynamically controls runtime telemetry across two isolated background threads (`gnss_stat` feature thread + dedicated `gnss_cpu_mon` CPU monitor thread): per-thread & per-core CPU utilisation (`/proc/stat` + `SYS_getdents64` `/proc/self/task` on Linux; `cpu_load_metric_get` + `k_thread_runtime_stats` on Zephyr), per-UART-port incoming PVT `received_at` jitter via `castle::dsa::t_digest<float, 64>` (`cep50`/`cep68`/`cep95`/`cep99` + `cdf(10/25/35 ms)`), and top-3 requested APIs/resources via Space-Saving `castle::dsa::top_k<data::resource_id, 8>`. |
+| **12. Runtime `statistic` service feature** | `service::statistic::enable()` / `disable()` dynamically controls runtime telemetry across two isolated background threads (`gnss_stat` feature thread + dedicated `gnss_perf_mon` monitor thread via `castle::perf::basic_perf_monitor` in `castle_ext/perf/`): per-thread & per-core CPU utilisation, heap & per-thread stack memory usage (`mincore` + `mallinfo2` + `/proc/self/status` on Linux; `k_thread_stack_space_get` + `sys_heap_runtime_stats_get` on Zephyr), per-UART-port incoming PVT `received_at` jitter via `castle::dsa::t_digest<float, 64>` (`cep50`/`cep68`/`cep95`/`cep99` + `cdf(10/25/35 ms)`), and top-3 requested APIs/resources via Space-Saving `castle::dsa::top_k<data::resource_id, 8>`. |
 ---
 
 ## 3. Repository & Module Structure
@@ -85,7 +85,7 @@ Every component in `include/gnss/` and `src/` obeys the Castle embedded contract
 │   │   ├── location_logger.hpp             # Async full-field logger for all 16 data_pool slots
 │   │   ├── diagnostic.hpp                  # DTC health monitor + L1/L2/L3 escalation via worker_pool
 │   │   ├── waypoint_list.hpp               # >= 50 m Vincenty waypoint ring + get_latest_waypoints
-│   │   └── statistic.hpp                   # Runtime CPU load, PVT jitter t-digest, resource top-k
+│   │   └── statistic.hpp                   # Runtime CPU, stack/heap memory, PVT jitter, resource top-k
 │   └── components/
 │       └── location_service.hpp            # Root facade owning service_graph + async_signal_block
 ├── src/                                    # 1-to-1 .cpp implementations + src/main.cpp CLI host
@@ -225,7 +225,7 @@ graph TD
 | 21 | `service::location_logger` | `uses<store>` | Yes (`feature<16>`) | — | 1 (`event_handler<16>`) |
 | 22 | `service::diagnostic` | `init_with<diagnostic_config>`, `uses<store, worker_pool, gnss_hal>` | Yes (`feature<16>`) | `update(time_point)` | 1 (`event_handler<16>`) |
 | 23 | `service::waypoint_list` | `init_with<waypoint_list_config>`, `uses<store, worker_pool>` | Yes (`feature<16>`) | `update(tick_count)` | 1 (`event_handler<16>`) |
-| 24 | `service::statistic` | `init_with<statistic_config>`, `uses<store>` | Yes (`feature<16>`) | `update(milliseconds)` | 2 (`event_handler<16>` + `cpu_worker_` `event_handler<4>`) |
+| 24 | `service::statistic` | `init_with<statistic_config>`, `uses<store>` | Yes (`feature<16>`) | `update(milliseconds)` | 2 (`event_handler<16>` + `perf_monitor_` `event_handler<4>`) |
 | 25 | `platform::tick_source` | — | Yes | — (drives all `update`s) | 1 (`event_handler<2>`) |
 
 ---
@@ -257,7 +257,7 @@ To keep host signal handling (`pause()` / `sigsuspend()` in `main()`, or Android
 | `diagnostic` | 1 | `event_handler<16>` | Consumes `location`/`hal_status` updates, runs 100 ms `diagnostic_manager` evaluation, publishes `diagnostic_status`. |
 | `waypoint_list` | 1 | `event_handler<16>` | Computes Vincenty distances on `location` updates, maintains pearl ring, serves `get_latest_waypoints`, snapshots for worker CSV flush. |
 | `statistic` (`gnss_stat`) | 1 | `event_handler<16>` | Consumes `location` (`t_digest` jitter), harvests `top_k` resource requests, formats periodic telemetry reports when enabled. |
-| `statistic` (`gnss_cpu_mon`) | 1 | `event_handler<4>` | Samples per-core & per-thread CPU load on its own thread and publishes `cpu_summary` via a lock-free `data_slot`. |
+| `statistic` (`gnss_perf_mon`) | 1 | `castle::perf::perf_monitor` (`event_handler<4>`) | Samples per-core/thread CPU load plus heap & per-thread stack usage (`castle_ext/perf`) and publishes `cpu_summary` + `memory_summary` via lock-free `data_slot`s. |
 | `tick_source` | 1 | `sigsuspend()` (10 ms `SIGALRM`) | Drains timer expirations + overruns into `tick_timer`, walks `service_graph` with `core::update_visitor`. |
 
 ### Concurrency & Lock-Free Primitives
@@ -453,10 +453,11 @@ stateDiagram-v2
 ### Local Customizations in `third_party/castle/`
 
 1. **`castle/core/config.hpp`, `castle/memory/new.hpp`, `castle/sync/mutex.hpp`, `castle/sync/atomic.hpp`**: Added `CASTLE_USING_ZEPHYR` detection, placement-new support for Zephyr `CONFIG_MINIMAL_LIBCPP`, and deterministic `irq_lock` / mutex atomic fallback for Cortex-M0+ targets lacking narrow/64-bit lock-free RMW instructions.
-2. **`castle/chrono/clock_variants/gcc_clock_variant.hpp`, `castle/events/event_handler.hpp`, `castle/events/thread_pool.hpp`**: Added native Zephyr `k_uptime_ticks()`, `k_thread` (with embedded `Z_KERNEL_STACK_OBJ_ALIGN` stacks), `k_mutex`, `k_condvar`, and OS thread naming (`pthread_setname_np` / `k_thread_name_set`) backends alongside POSIX `pthread`s.
+2. **`castle/chrono/clock_variants/gcc_clock_variant.hpp`, `castle/events/event_handler.hpp`, `castle/events/thread_pool.hpp`, `castle/events/detail/thread_stack_registry.hpp`**: Added native Zephyr `k_uptime_ticks()`, `k_thread` (with embedded `Z_KERNEL_STACK_OBJ_ALIGN` stacks), `k_mutex`, `k_condvar`, OS thread naming (`pthread_setname_np` / `k_thread_name_set`), and zero-heap Linux pthread stack bounds registration alongside POSIX `pthread`s.
 3. **`castle_ext/io/file/` (`types.hpp`, `linux_file.hpp`, `zephyr_file.hpp`, `file.hpp`)**: Separated POSIX descriptor (`linux_file`) and Zephyr `fs_file_t` (`zephyr_file` under `CONFIG_FILE_SYSTEM`) implementations behind the `file.hpp` umbrella (`basic_file`).
 4. **`castle_ext/io/uart/` (`types.hpp`, `linux_uart.hpp`, `zephyr_uart.hpp`, `uart.hpp`)**: Separated POSIX `<termios.h>` (`linux_uart` / `basic_uart`) and Zephyr (`zephyr_uart` implementing DMA/IRQ reception, dedicated `dma_feeder` thread, `struct ring_buf` buffering, and `uart_tx` / `uart_configure` adaptation) behind the `uart.hpp` umbrella.
-5. **Prior Castle extensions preserved**: `castle/dsa/string.hpp` (`bounded(size_)`), `castle_ext/serialization/ini.hpp` (`parse_integer`), `castle_ext/protocols/ubx/config_keys.hpp` (1,016 keys), and `castle_ext/protocols/ubx/messages/rxm_tm.hpp`.
+5. **`castle_ext/perf/` (`types.hpp`, `linux_perf.hpp`, `zephyr_perf.hpp`, `perf_monitor.hpp`, `perf.hpp`)**: Reusable allocation-free self-process CPU, heap, and per-thread stack telemetry samplers (`linux_sampler` / `zephyr_sampler` / `basic_sampler`) plus asynchronous `basic_perf_monitor` (`event_handler` + wait-free `data_slot`s).
+6. **Prior Castle extensions preserved**: `castle/dsa/string.hpp` (`bounded(size_)`), `castle_ext/serialization/ini.hpp` (`parse_integer`), `castle_ext/protocols/ubx/config_keys.hpp` (1,016 keys), and `castle_ext/protocols/ubx/messages/rxm_tm.hpp`.
 ---
 
 ## 9. Coding Conventions & Extension Playbooks

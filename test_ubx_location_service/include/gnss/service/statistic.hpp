@@ -1,6 +1,6 @@
 /**
  * @file statistic.hpp
- * @brief Runtime service-layer telemetry: thread CPU load, PVT jitter t-digest, and resource top-k.
+ * @brief Runtime service-layer telemetry: CPU load, stack/heap memory, PVT jitter, and resource top-k.
  *
  * Can be enabled or disabled dynamically at run time (`enable()` / `disable()`), mirroring raw
  * recording under `gnss_hal`. Runs on two isolated background threads so neither `main()` nor any
@@ -8,10 +8,10 @@
  *   1. `feature<statistic, 16U>` thread: consumes per-port `location` (`received_at` arrival jitter
  *      via one `castle::dsa::t_digest<float, 64U>` per UART port) and `hal_status`, folds atomic
  *      request deltas into `castle::dsa::top_k<data::resource_id, 8U>`, and formats periodic reports.
- *   2. Dedicated `cpu_worker_` (`event_handler<4U>`) thread: samples per-core and per-thread CPU
- *      utilisation (`/proc/stat` + `/proc/self/task/<tid>/stat` on Embedded Linux;
- *      `cpu_load_metric_get` + `k_thread_runtime_stats_all_get` + `k_thread_foreach` on Zephyr)
- *      and publishes results through a lock-free `data_slot`.
+ *   2. Dedicated `perf_monitor_` (`castle::perf::basic_perf_monitor`) thread (`gnss_perf_mon`):
+ *      samples per-core and per-thread CPU utilisation plus per-thread stack high-water mark and
+ *      heap usage on Embedded Linux and Zephyr RTOS, publishing results through lock-free
+ *      `data_slot`s.
  */
 #ifndef GNSS_SERVICE_STATISTIC_HPP
 #define GNSS_SERVICE_STATISTIC_HPP
@@ -20,13 +20,13 @@
 #include "gnss/service/feature.hpp"
 
 #include "castle/dsa/array.hpp"
-#include "castle/dsa/string.hpp"
 #include "castle/dsa/t_digest.hpp"
 #include "castle/dsa/top_k.hpp"
 #include "castle/dsa/vector.hpp"
-#include "castle/events/event_handler.hpp"
 #include "castle/sync/atomic.hpp"
+#include "castle/utility/string_builder.hpp"
 #include "castle_ext/data/data_slot.hpp"
+#include "castle_ext/perf/perf.hpp"
 
 #include <stdint.h>
 
@@ -38,32 +38,17 @@ namespace service
 namespace statistic_types
 {
 
-static constexpr castle::size_type max_threads = 24U;
-static constexpr castle::size_type max_cores = 16U;
+static constexpr castle::size_type max_threads = castle::perf::default_max_threads;
+static constexpr castle::size_type max_cores = castle::perf::default_max_cores;
 static constexpr castle::size_type jitter_capacity = 64U;
 static constexpr castle::size_type top_k_capacity = 8U;
 static constexpr castle::size_type top_reported = 3U;
 
-struct thread_cpu_stat
-{
-    uint32_t thread_id = 0U;
-    int16_t priority = 0;
-    int16_t cpu_core = -1;
-    castle::dsa::string<20U> name{};
-    uint64_t execution_units = 0U;   /**< Cumulative jiffies (Linux) or execution cycles (Zephyr). */
-    uint64_t window_units = 0U;      /**< Delta over the latest CPU sampling window. */
-    float usage_percent = 0.0F;      /**< Thread CPU utilisation [0..100 %]. */
-};
-
-struct cpu_summary
-{
-    gnss::milliseconds sampled_at{0};
-    uint32_t online_cores = 0U;
-    float system_usage_percent = 0.0F;
-    uint64_t total_execution_units = 0U;
-    castle::dsa::array<float, max_cores> core_usage_percent{};
-    castle::dsa::vector<thread_cpu_stat, max_threads> threads{};
-};
+using thread_cpu_stat = castle::perf::basic_thread_cpu_stat<>;
+using cpu_summary = castle::perf::basic_cpu_summary<max_threads, max_cores>;
+using thread_stack_stat = castle::perf::basic_thread_stack_stat<>;
+using heap_stat = castle::perf::heap_stat;
+using memory_summary = castle::perf::basic_memory_summary<max_threads>;
 
 struct pvt_jitter_stat
 {
@@ -94,6 +79,7 @@ struct report
     gnss::milliseconds stamp{0};
     bool enabled = false;
     cpu_summary cpu{};
+    memory_summary memory{};
     pvt_jitter_stat jitter{};                                     /**< Control-port (port 0) summary. */
     castle::dsa::array<pvt_jitter_stat, max_ports> port_jitter{}; /**< Per-UART-port jitter summaries. */
     uint64_t total_requests = 0U;
@@ -115,6 +101,9 @@ public:
 
     using thread_cpu_stat = statistic_types::thread_cpu_stat;
     using cpu_summary = statistic_types::cpu_summary;
+    using thread_stack_stat = statistic_types::thread_stack_stat;
+    using heap_stat = statistic_types::heap_stat;
+    using memory_summary = statistic_types::memory_summary;
     using pvt_jitter_stat = statistic_types::pvt_jitter_stat;
     using resource_usage = statistic_types::resource_usage;
     using report = statistic_types::report;
@@ -139,21 +128,10 @@ public:
     castle_ext::data::snapshot<report> latest_report() const noexcept;
 
 private:
-    using cpu_worker_type = castle::events::event_handler<4U>;
+    using perf_monitor_type = castle::perf::basic_perf_monitor<max_threads, max_cores>;
     using digest_type = castle::dsa::t_digest<float, jitter_capacity>;
     using top_k_type = castle::dsa::top_k<data::resource_id, top_k_capacity>;
 
-    struct core_counters
-    {
-        uint64_t idle = 0U;
-        uint64_t total = 0U;
-    };
-
-    struct prev_thread_entry
-    {
-        uint32_t thread_id = 0U;
-        uint64_t execution_units = 0U;
-    };
     struct port_jitter_state
     {
         digest_type digest{};
@@ -179,33 +157,23 @@ private:
     void emit_report() noexcept;
     void reset_feature_session() noexcept;
     void clear_prev_pvt() noexcept;
-    void sample_cpu() noexcept;
-    void reset_cpu_baseline() noexcept;
-    uint64_t lookup_prev_thread(uint32_t thread_id, bool& found) const noexcept;
 
     const config::statistic_config& config_;
 
-    // Dedicated CPU-usage sampling thread (`gnss_cpu_mon`) + lock-free handoff slot.
-    cpu_worker_type cpu_worker_{};
-    castle_ext::data::data_slot<cpu_summary, 2U> cpu_slot_{};
+    // Dedicated CPU/memory sampling monitor (`gnss_perf_mon`) + lock-free report slot.
+    perf_monitor_type perf_monitor_{};
     castle_ext::data::data_slot<report, 2U> report_slot_{};
 
-    // CPU-worker thread state.
-    castle::dsa::array<core_counters, max_cores> prev_cores_{};
-    core_counters prev_total_core_{};
-    castle::dsa::vector<prev_thread_entry, max_threads> prev_threads_{};
-    uint64_t prev_all_cycles_ = 0U;
-    bool cpu_baseline_valid_ = false;
-
-    // Feature-thread state.
+    // Feature-thread state (kept off the feature stack for small RTOS stacks).
     castle::dsa::array<port_jitter_state, max_ports> pvt_ports_{};
     top_k_type resources_{};
     castle::dsa::array<uint32_t, data::resource_count> last_request_counts_{};
+    report report_scratch_{};
+    castle::string_builder<480U> report_line_{};
     uint32_t last_mode_generation_ = 0U;
 
     // Cross-thread / tick-thread state.
     castle::atomic<bool> enabled_{false};
-    castle::atomic<bool> cpu_sample_posted_{false};
     castle::atomic<bool> report_posted_{false};
     gnss::milliseconds cpu_elapsed_{0};
     gnss::milliseconds report_elapsed_{0};

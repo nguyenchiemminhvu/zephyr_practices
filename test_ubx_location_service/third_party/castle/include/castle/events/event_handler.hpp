@@ -56,6 +56,9 @@
 #include <errno.h>
 #if CASTLE_USING_PTHREAD
 #include <pthread.h>
+#if defined(__linux__)
+#include "castle/events/detail/thread_stack_registry.hpp"
+#endif
 #elif CASTLE_USING_ZEPHYR
 #include <zephyr/kernel.h>
 #endif
@@ -1174,6 +1177,9 @@ private:
 #if CASTLE_USING_PTHREAD
     static void* thread_entry(void* arg) CASTLE_NOEXCEPT
     {
+#if defined(__linux__)
+        detail::scoped_thread_stack_guard stack_guard{};
+#endif
         event_handler* handler = static_cast<event_handler*>(arg);
         handler->run_loop();
         return nullptr;

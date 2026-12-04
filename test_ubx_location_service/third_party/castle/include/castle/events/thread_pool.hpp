@@ -49,6 +49,9 @@
 
 #if CASTLE_USING_PTHREAD
 #include <pthread.h>
+#if defined(__linux__)
+#include "castle/events/detail/thread_stack_registry.hpp"
+#endif
 #elif CASTLE_USING_ZEPHYR
 #include <zephyr/kernel.h>
 #endif
@@ -545,6 +548,9 @@ private:
 #if CASTLE_USING_PTHREAD
     static void* worker_entry(void* arg) CASTLE_NOEXCEPT
     {
+#if defined(__linux__)
+        detail::scoped_thread_stack_guard stack_guard{};
+#endif
         thread_pool* pool = static_cast<thread_pool*>(arg);
         pool->worker_loop();
         return nullptr;
